@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1357,20 +1358,63 @@ inline void render_document(const dom::Document& doc, Backend& backend,
 
 // ---- render/software.hpp ----
 // Simple software rasterizer backend – fills an RGBA buffer.
-// Covers rect / circle / ellipse / basic path fills for sprite & icon use.
+// Covers rect / circle / basic path fills for sprite & icon use.
 // Zero external deps.  Pair with png.hpp for file output.
+//
+// Hardened for MCP / untrusted input:
+//   - explicit max dimension and pixel-count caps
+//   - overflow-safe size arithmetic
+//   - rejected frames leave the previous buffer unchanged
 
 
 namespace svgpp2::render {
 
+struct RasterLimits {
+    int max_width  = 8192;
+    int max_height = 8192;
+    // max_pixels prevents width*height overflow and runaway memory
+    std::size_t max_pixels = 8192ull * 8192ull; // 64M pixels ≈ 256 MiB RGBA
+};
+
 class SoftwareBackend : public Backend {
 public:
-    explicit SoftwareBackend(int w = 0, int h = 0) { resize(w, h); }
+    explicit SoftwareBackend(int w = 0, int h = 0,
+                             RasterLimits limits = {})
+        : limits_(limits)
+    {
+        resize(w, h);
+    }
 
-    void resize(int w, int h) {
-        width_ = std::max(0, w);
-        height_ = std::max(0, h);
-        pixels_.assign(static_cast<std::size_t>(width_ * height_ * 4), 0);
+    const RasterLimits& limits() const noexcept { return limits_; }
+    void set_limits(RasterLimits lim) { limits_ = lim; }
+
+    // Returns false if dimensions are rejected (overflow / over limit).
+    bool resize(int w, int h) {
+        if (w < 0 || h < 0) return false;
+        if (w > limits_.max_width || h > limits_.max_height) return false;
+
+        // Overflow-safe pixel count: w * h
+        if (w > 0 && static_cast<std::size_t>(h) >
+                limits_.max_pixels / static_cast<std::size_t>(w)) {
+            return false;
+        }
+        const std::size_t pixels = static_cast<std::size_t>(w) *
+                                   static_cast<std::size_t>(h);
+
+        // Overflow-safe byte count: pixels * 4
+        if (pixels > (std::numeric_limits<std::size_t>::max)() / 4) {
+            return false;
+        }
+        const std::size_t bytes = pixels * 4;
+
+        try {
+            pixels_.assign(bytes, 0);
+        } catch (...) {
+            return false;
+        }
+        width_ = w;
+        height_ = h;
+        return true;
     }
 
     int width()  const noexcept { return width_; }
@@ -1378,15 +1422,29 @@ public:
     const std::vector<std::uint8_t>& pixels() const noexcept { return pixels_; }
     std::vector<std::uint8_t>&       pixels()       noexcept { return pixels_; }
 
-    // ---- Backend interface ----
+    // True if the last begin_frame was accepted.
+    bool frame_ok() const noexcept { return frame_ok_; }
+
     void begin_frame(int w, int h) override {
-        if (w != width_ || h != height_) resize(w, h);
-        else std::fill(pixels_.begin(), pixels_.end(), 0);
+        frame_ok_ = false;
+        if (w == width_ && h == height_ && !pixels_.empty()) {
+            std::fill(pixels_.begin(), pixels_.end(), 0);
+            frame_ok_ = true;
+            return;
+        }
+        frame_ok_ = resize(w, h);
     }
+
     void end_frame() override {}
+
     void clear(Color c) override {
+        if (!frame_ok_ || pixels_.empty()) return;
         auto r = to_u8(c.r), g = to_u8(c.g), b = to_u8(c.b), a = to_u8(c.a);
-        for (int i = 0; i < width_ * height_; ++i) {
+        const std::size_t n = static_cast<std::size_t>(width_) *
+                              static_cast<std::size_t>(height_);
+        // Guard: buffer must hold n*4 bytes
+        if (pixels_.size() < n * 4) return;
+        for (std::size_t i = 0; i < n; ++i) {
             pixels_[i*4+0] = r; pixels_[i*4+1] = g;
             pixels_[i*4+2] = b; pixels_[i*4+3] = a;
         }
@@ -1395,24 +1453,16 @@ public:
     void draw_path(const std::vector<dom::PathCommand>& cmds,
                    const PathStyle& style,
                    const geom::Matrix& xf) override {
-        if (style.fill.kind == Paint::Kind::None) return;
-        // Rasterise via scan-converted polygon of the path points (polyline approx)
+        if (!frame_ok_ || style.fill.kind == Paint::Kind::None) return;
         std::vector<geom::Point> poly;
+        poly.reserve(cmds.size() * 4);
         double cx = 0, cy = 0;
         for (const auto& c : cmds) {
             using K = dom::PathCommand::Kind;
             const auto& p = c.params;
-            auto map = [&](double x, double y) {
-                return xf.map({x, y});
-            };
+            auto map = [&](double x, double y) { return xf.map({x, y}); };
             switch (c.kind) {
                 case K::Move:
-                    if (p.size() >= 2) {
-                        cx = c.relative ? cx + p[0] : p[0];
-                        cy = c.relative ? cy + p[1] : p[1];
-                        poly.push_back(map(cx, cy));
-                    }
-                    break;
                 case K::Line:
                     if (p.size() >= 2) {
                         cx = c.relative ? cx + p[0] : p[0];
@@ -1434,7 +1484,6 @@ public:
                     break;
                 case K::Cubic:
                     if (p.size() >= 6) {
-                        // sample cubic
                         double x0 = cx, y0 = cy;
                         double x1 = c.relative ? cx + p[0] : p[0];
                         double y1 = c.relative ? cy + p[1] : p[1];
@@ -1443,8 +1492,7 @@ public:
                         double x3 = c.relative ? cx + p[4] : p[4];
                         double y3 = c.relative ? cy + p[5] : p[5];
                         for (int s = 1; s <= 8; ++s) {
-                            double t = s / 8.0;
-                            double u = 1 - t;
+                            double t = s / 8.0, u = 1 - t;
                             double x = u*u*u*x0 + 3*u*u*t*x1 + 3*u*t*t*x2 + t*t*t*x3;
                             double y = u*u*u*y0 + 3*u*u*t*y1 + 3*u*t*t*y2 + t*t*t*y3;
                             poly.push_back(map(x, y));
@@ -1464,35 +1512,35 @@ public:
 
     void draw_rect(geom::Rect r, const PathStyle& style,
                    const geom::Matrix& xf) override {
-        if (style.fill.kind == Paint::Kind::None) return;
-        // axis-aligned fast path when transform is identity
+        if (!frame_ok_ || style.fill.kind == Paint::Kind::None) return;
         if (xf.a == 1 && xf.b == 0 && xf.c == 0 && xf.d == 1) {
-            int x0 = clamp_i(static_cast<int>(std::floor(r.x + xf.e)));
-            int y0 = clamp_i_y(static_cast<int>(std::floor(r.y + xf.f)));
-            int x1 = clamp_i(static_cast<int>(std::ceil(r.x + r.w + xf.e)));
-            int y1 = clamp_i_y(static_cast<int>(std::ceil(r.y + r.h + xf.f)));
+            int x0 = clamp_x(static_cast<int>(std::floor(r.x + xf.e)));
+            int y0 = clamp_y(static_cast<int>(std::floor(r.y + xf.f)));
+            int x1 = clamp_x(static_cast<int>(std::ceil(r.x + r.w + xf.e)));
+            int y1 = clamp_y(static_cast<int>(std::ceil(r.y + r.h + xf.f)));
+            if (x1 <= x0 || y1 <= y0) return;
             auto col = style.fill.solid;
             for (int y = y0; y < y1; ++y)
                 for (int x = x0; x < x1; ++x)
                     put(x, y, col);
             return;
         }
-        Backend::draw_rect(r, style, xf); // falls back to path
+        Backend::draw_rect(r, style, xf);
     }
 
     void draw_circle(geom::Point center, double radius,
                      const PathStyle& style,
                      const geom::Matrix& xf) override {
-        if (style.fill.kind == Paint::Kind::None || radius <= 0) return;
+        if (!frame_ok_ || style.fill.kind == Paint::Kind::None || radius <= 0) return;
         auto c = xf.map(center);
-        // approximate scale from matrix
         double sx = std::sqrt(xf.a * xf.a + xf.b * xf.b);
-        double r = radius * sx;
-        int x0 = clamp_i(static_cast<int>(std::floor(c.x - r)));
-        int y0 = clamp_i_y(static_cast<int>(std::floor(c.y - r)));
-        int x1 = clamp_i(static_cast<int>(std::ceil(c.x + r)));
-        int y1 = clamp_i_y(static_cast<int>(std::ceil(c.y + r)));
-        double r2 = r * r;
+        double rad = radius * sx;
+        if (!(rad > 0) || !std::isfinite(rad)) return;
+        int x0 = clamp_x(static_cast<int>(std::floor(c.x - rad)));
+        int y0 = clamp_y(static_cast<int>(std::floor(c.y - rad)));
+        int x1 = clamp_x(static_cast<int>(std::ceil(c.x + rad)));
+        int y1 = clamp_y(static_cast<int>(std::ceil(c.y + rad)));
+        double r2 = rad * rad;
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
                 double dx = x + 0.5 - c.x, dy = y + 0.5 - c.y;
@@ -1507,19 +1555,22 @@ private:
         v = std::max(0.f, std::min(1.f, v));
         return static_cast<std::uint8_t>(v * 255.f + 0.5f);
     }
-    int clamp_i(int x) const { return std::max(0, std::min(width_, x)); }
-    int clamp_i_y(int y) const { return std::max(0, std::min(height_, y)); }
+    int clamp_x(int x) const { return std::max(0, std::min(width_, x)); }
+    int clamp_y(int y) const { return std::max(0, std::min(height_, y)); }
 
     void put(int x, int y, Color c) {
         if (x < 0 || y < 0 || x >= width_ || y >= height_) return;
-        std::size_t i = static_cast<std::size_t>((y * width_ + x) * 4);
-        // source-over
+        const std::size_t i = static_cast<std::size_t>(y) *
+                              static_cast<std::size_t>(width_) * 4u +
+                              static_cast<std::size_t>(x) * 4u;
+        if (i + 3 >= pixels_.size()) return; // belt-and-suspenders
         float sa = c.a;
         float da = pixels_[i+3] / 255.f;
         float out_a = sa + da * (1 - sa);
         if (out_a <= 0) return;
         auto blend = [&](float s, std::uint8_t d) {
-            return static_cast<std::uint8_t>(((s * sa + (d/255.f) * da * (1-sa)) / out_a) * 255.f + 0.5f);
+            return static_cast<std::uint8_t>(
+                ((s * sa + (d/255.f) * da * (1-sa)) / out_a) * 255.f + 0.5f);
         };
         pixels_[i+0] = blend(c.r, pixels_[i+0]);
         pixels_[i+1] = blend(c.g, pixels_[i+1]);
@@ -1527,16 +1578,19 @@ private:
         pixels_[i+3] = to_u8(out_a);
     }
 
-    // Even-odd style scanline fill
     void fill_polygon(const std::vector<geom::Point>& poly, Color col) {
         if (poly.size() < 3) return;
         double miny = poly[0].y, maxy = poly[0].y;
-        for (auto& p : poly) { miny = std::min(miny, p.y); maxy = std::max(maxy, p.y); }
-        int y0 = clamp_i_y(static_cast<int>(std::floor(miny)));
-        int y1 = clamp_i_y(static_cast<int>(std::ceil(maxy)));
+        for (auto& p : poly) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y)) return;
+            miny = std::min(miny, p.y); maxy = std::max(maxy, p.y);
+        }
+        int y0 = clamp_y(static_cast<int>(std::floor(miny)));
+        int y1 = clamp_y(static_cast<int>(std::ceil(maxy)));
         for (int y = y0; y < y1; ++y) {
             double scan = y + 0.5;
             std::vector<double> xs;
+            xs.reserve(poly.size());
             for (std::size_t i = 0, n = poly.size(); i < n; ++i) {
                 auto a = poly[i], b = poly[(i+1)%n];
                 if ((a.y <= scan && b.y > scan) || (b.y <= scan && a.y > scan)) {
@@ -1546,14 +1600,16 @@ private:
             }
             std::sort(xs.begin(), xs.end());
             for (std::size_t i = 0; i + 1 < xs.size(); i += 2) {
-                int x0 = clamp_i(static_cast<int>(std::floor(xs[i])));
-                int x1 = clamp_i(static_cast<int>(std::ceil(xs[i+1])));
+                int x0 = clamp_x(static_cast<int>(std::floor(xs[i])));
+                int x1 = clamp_x(static_cast<int>(std::ceil(xs[i+1])));
                 for (int x = x0; x < x1; ++x) put(x, y, col);
             }
         }
     }
 
+    RasterLimits limits_;
     int width_ = 0, height_ = 0;
+    bool frame_ok_ = false;
     std::vector<std::uint8_t> pixels_;
 };
 
@@ -1564,8 +1620,10 @@ private:
 // Uses uncompressed deflate stored blocks (valid PNG, larger files).
 // BSL-1.0 compatible; no libpng required.
 //
-// For production size/speed, swap this for Boost.GIL + libpng or
-// an MIT/zlib backend (plutosvg / nanosvg) via render::Backend.
+// Hardened:
+//   - CRC table is function-local static with C++11 magic-static init (thread-safe)
+//   - dimension / pointer validation before encoding
+//   - output size capped to avoid pathological allocations
 
 
 namespace svgpp2::render {
@@ -1579,18 +1637,21 @@ inline void put32(std::vector<std::uint8_t>& o, std::uint32_t v) {
     o.push_back(static_cast<std::uint8_t>( v        & 0xff));
 }
 
+// Thread-safe: C++11 guarantees concurrent initialization of function-local
+// statics is performed exactly once.
 inline std::uint32_t crc32(const std::uint8_t* data, std::size_t len) {
-    static std::uint32_t table[256];
-    static bool init = false;
-    if (!init) {
+    // Function-local static array: initialized exactly once, thread-safe (C++11).
+    static const auto table = []() {
+        std::uint32_t t[256];
         for (std::uint32_t i = 0; i < 256; ++i) {
             std::uint32_t c = i;
             for (int k = 0; k < 8; ++k)
                 c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
+            t[i] = c;
         }
-        init = true;
-    }
+        return std::vector<std::uint32_t>(t, t + 256);
+    }();
+
     std::uint32_t c = 0xffffffffu;
     for (std::size_t i = 0; i < len; ++i)
         c = table[(c ^ data[i]) & 0xff] ^ (c >> 8);
@@ -1603,12 +1664,10 @@ inline void chunk(std::vector<std::uint8_t>& o, const char type[4],
     std::size_t type_pos = o.size();
     o.insert(o.end(), type, type + 4);
     o.insert(o.end(), data.begin(), data.end());
-    // CRC over type + data
     std::uint32_t crc = crc32(o.data() + type_pos, 4 + data.size());
     put32(o, crc);
 }
 
-// Adler-32 for zlib wrapper
 inline std::uint32_t adler32(const std::uint8_t* data, std::size_t len) {
     std::uint32_t a = 1, b = 0;
     for (std::size_t i = 0; i < len; ++i) {
@@ -1621,63 +1680,69 @@ inline std::uint32_t adler32(const std::uint8_t* data, std::size_t len) {
 } // namespace png_detail
 
 // Encode RGBA8 buffer to PNG bytes (uncompressed deflate).
+// Returns empty vector on invalid input or allocation failure.
 inline std::vector<std::uint8_t>
 encode_png_rgba(const std::uint8_t* rgba, int width, int height) {
     using namespace png_detail;
     std::vector<std::uint8_t> out;
-    if (width <= 0 || height <= 0 || !rgba) return out;
+    if (!rgba || width <= 0 || height <= 0) return out;
+    // Hard cap consistent with SoftwareBackend defaults
+    if (width > 8192 || height > 8192) return out;
+    if (static_cast<std::size_t>(height) >
+        (std::numeric_limits<std::size_t>::max)() / static_cast<std::size_t>(width))
+        return out;
+    const std::size_t pixels = static_cast<std::size_t>(width) *
+                               static_cast<std::size_t>(height);
+    if (pixels > 8192ull * 8192ull) return out;
+    if (pixels > (std::numeric_limits<std::size_t>::max)() / 4) return out;
 
-    // Signature
-    static const std::uint8_t sig[] = {137,80,78,71,13,10,26,10};
-    out.insert(out.end(), sig, sig + 8);
+    try {
+        static const std::uint8_t sig[] = {137,80,78,71,13,10,26,10};
+        out.insert(out.end(), sig, sig + 8);
 
-    // IHDR
-    std::vector<std::uint8_t> ihdr;
-    put32(ihdr, static_cast<std::uint32_t>(width));
-    put32(ihdr, static_cast<std::uint32_t>(height));
-    ihdr.push_back(8);  // bit depth
-    ihdr.push_back(6);  // RGBA
-    ihdr.push_back(0);  // compression
-    ihdr.push_back(0);  // filter
-    ihdr.push_back(0);  // interlace
-    chunk(out, "IHDR", ihdr);
+        std::vector<std::uint8_t> ihdr;
+        put32(ihdr, static_cast<std::uint32_t>(width));
+        put32(ihdr, static_cast<std::uint32_t>(height));
+        ihdr.push_back(8);
+        ihdr.push_back(6);
+        ihdr.push_back(0);
+        ihdr.push_back(0);
+        ihdr.push_back(0);
+        chunk(out, "IHDR", ihdr);
 
-    // Raw image data with filter byte 0 per scanline
-    std::vector<std::uint8_t> raw;
-    raw.reserve(static_cast<std::size_t>(height) * (1 + width * 4));
-    for (int y = 0; y < height; ++y) {
-        raw.push_back(0); // None filter
-        const std::uint8_t* row = rgba + y * width * 4;
-        raw.insert(raw.end(), row, row + width * 4);
+        std::vector<std::uint8_t> raw;
+        raw.reserve(pixels * 4 + static_cast<std::size_t>(height));
+        for (int y = 0; y < height; ++y) {
+            raw.push_back(0);
+            const std::uint8_t* row = rgba + static_cast<std::size_t>(y) * width * 4;
+            raw.insert(raw.end(), row, row + width * 4);
+        }
+
+        std::vector<std::uint8_t> zbuf;
+        zbuf.push_back(0x78);
+        zbuf.push_back(0x01);
+
+        std::size_t pos = 0;
+        while (pos < raw.size()) {
+            std::size_t chunk_len = std::min<std::size_t>(65535, raw.size() - pos);
+            bool last = (pos + chunk_len >= raw.size());
+            zbuf.push_back(last ? 0x01 : 0x00);
+            zbuf.push_back(static_cast<std::uint8_t>(chunk_len & 0xff));
+            zbuf.push_back(static_cast<std::uint8_t>((chunk_len >> 8) & 0xff));
+            std::uint16_t nlen = static_cast<std::uint16_t>(~chunk_len);
+            zbuf.push_back(static_cast<std::uint8_t>(nlen & 0xff));
+            zbuf.push_back(static_cast<std::uint8_t>((nlen >> 8) & 0xff));
+            zbuf.insert(zbuf.end(),
+                        raw.begin() + static_cast<std::ptrdiff_t>(pos),
+                        raw.begin() + static_cast<std::ptrdiff_t>(pos + chunk_len));
+            pos += chunk_len;
+        }
+        put32(zbuf, adler32(raw.data(), raw.size()));
+        chunk(out, "IDAT", zbuf);
+        chunk(out, "IEND", {});
+    } catch (...) {
+        out.clear();
     }
-
-    // zlib stream with stored (uncompressed) blocks
-    std::vector<std::uint8_t> zbuf;
-    zbuf.push_back(0x78); // CMF
-    zbuf.push_back(0x01); // FLG (no dict, check bits)
-
-    // Split into stored blocks of max 65535 bytes
-    std::size_t pos = 0;
-    while (pos < raw.size()) {
-        std::size_t chunk_len = std::min<std::size_t>(65535, raw.size() - pos);
-        bool last = (pos + chunk_len >= raw.size());
-        zbuf.push_back(last ? 0x01 : 0x00); // BFINAL + BTYPE=00
-        zbuf.push_back(static_cast<std::uint8_t>(chunk_len & 0xff));
-        zbuf.push_back(static_cast<std::uint8_t>((chunk_len >> 8) & 0xff));
-        std::uint16_t nlen = static_cast<std::uint16_t>(~chunk_len);
-        zbuf.push_back(static_cast<std::uint8_t>(nlen & 0xff));
-        zbuf.push_back(static_cast<std::uint8_t>((nlen >> 8) & 0xff));
-        zbuf.insert(zbuf.end(), raw.begin() + static_cast<std::ptrdiff_t>(pos),
-                    raw.begin() + static_cast<std::ptrdiff_t>(pos + chunk_len));
-        pos += chunk_len;
-    }
-    std::uint32_t adler = adler32(raw.data(), raw.size());
-    put32(zbuf, adler);
-
-    chunk(out, "IDAT", zbuf);
-
-    // IEND
-    chunk(out, "IEND", {});
     return out;
 }
 
