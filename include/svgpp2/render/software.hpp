@@ -1,0 +1,211 @@
+#pragma once
+// Simple software rasterizer backend – fills an RGBA buffer.
+// Covers rect / circle / ellipse / basic path fills for sprite & icon use.
+// Zero external deps.  Pair with png.hpp for file output.
+
+#include "svgpp2/render/backend.hpp"
+#include "svgpp2/geom/types.hpp"
+#include "svgpp2/parser/path.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace svgpp2::render {
+
+class SoftwareBackend : public Backend {
+public:
+    explicit SoftwareBackend(int w = 0, int h = 0) { resize(w, h); }
+
+    void resize(int w, int h) {
+        width_ = std::max(0, w);
+        height_ = std::max(0, h);
+        pixels_.assign(static_cast<std::size_t>(width_ * height_ * 4), 0);
+    }
+
+    int width()  const noexcept { return width_; }
+    int height() const noexcept { return height_; }
+    const std::vector<std::uint8_t>& pixels() const noexcept { return pixels_; }
+    std::vector<std::uint8_t>&       pixels()       noexcept { return pixels_; }
+
+    // ---- Backend interface ----
+    void begin_frame(int w, int h) override {
+        if (w != width_ || h != height_) resize(w, h);
+        else std::fill(pixels_.begin(), pixels_.end(), 0);
+    }
+    void end_frame() override {}
+    void clear(Color c) override {
+        auto r = to_u8(c.r), g = to_u8(c.g), b = to_u8(c.b), a = to_u8(c.a);
+        for (int i = 0; i < width_ * height_; ++i) {
+            pixels_[i*4+0] = r; pixels_[i*4+1] = g;
+            pixels_[i*4+2] = b; pixels_[i*4+3] = a;
+        }
+    }
+
+    void draw_path(const std::vector<dom::PathCommand>& cmds,
+                   const PathStyle& style,
+                   const geom::Matrix& xf) override {
+        if (style.fill.kind == Paint::Kind::None) return;
+        // Rasterise via scan-converted polygon of the path points (polyline approx)
+        std::vector<geom::Point> poly;
+        double cx = 0, cy = 0;
+        for (const auto& c : cmds) {
+            using K = dom::PathCommand::Kind;
+            const auto& p = c.params;
+            auto map = [&](double x, double y) {
+                return xf.map({x, y});
+            };
+            switch (c.kind) {
+                case K::Move:
+                    if (p.size() >= 2) {
+                        cx = c.relative ? cx + p[0] : p[0];
+                        cy = c.relative ? cy + p[1] : p[1];
+                        poly.push_back(map(cx, cy));
+                    }
+                    break;
+                case K::Line:
+                    if (p.size() >= 2) {
+                        cx = c.relative ? cx + p[0] : p[0];
+                        cy = c.relative ? cy + p[1] : p[1];
+                        poly.push_back(map(cx, cy));
+                    }
+                    break;
+                case K::HLine:
+                    if (!p.empty()) {
+                        cx = c.relative ? cx + p[0] : p[0];
+                        poly.push_back(map(cx, cy));
+                    }
+                    break;
+                case K::VLine:
+                    if (!p.empty()) {
+                        cy = c.relative ? cy + p[0] : p[0];
+                        poly.push_back(map(cx, cy));
+                    }
+                    break;
+                case K::Cubic:
+                    if (p.size() >= 6) {
+                        // sample cubic
+                        double x0 = cx, y0 = cy;
+                        double x1 = c.relative ? cx + p[0] : p[0];
+                        double y1 = c.relative ? cy + p[1] : p[1];
+                        double x2 = c.relative ? cx + p[2] : p[2];
+                        double y2 = c.relative ? cy + p[3] : p[3];
+                        double x3 = c.relative ? cx + p[4] : p[4];
+                        double y3 = c.relative ? cy + p[5] : p[5];
+                        for (int s = 1; s <= 8; ++s) {
+                            double t = s / 8.0;
+                            double u = 1 - t;
+                            double x = u*u*u*x0 + 3*u*u*t*x1 + 3*u*t*t*x2 + t*t*t*x3;
+                            double y = u*u*u*y0 + 3*u*u*t*y1 + 3*u*t*t*y2 + t*t*t*y3;
+                            poly.push_back(map(x, y));
+                        }
+                        cx = x3; cy = y3;
+                    }
+                    break;
+                case K::Close:
+                    if (!poly.empty()) poly.push_back(poly.front());
+                    break;
+                default: break;
+            }
+        }
+        if (poly.size() >= 3)
+            fill_polygon(poly, style.fill.solid);
+    }
+
+    void draw_rect(geom::Rect r, const PathStyle& style,
+                   const geom::Matrix& xf) override {
+        if (style.fill.kind == Paint::Kind::None) return;
+        // axis-aligned fast path when transform is identity
+        if (xf.a == 1 && xf.b == 0 && xf.c == 0 && xf.d == 1) {
+            int x0 = clamp_i(static_cast<int>(std::floor(r.x + xf.e)));
+            int y0 = clamp_i_y(static_cast<int>(std::floor(r.y + xf.f)));
+            int x1 = clamp_i(static_cast<int>(std::ceil(r.x + r.w + xf.e)));
+            int y1 = clamp_i_y(static_cast<int>(std::ceil(r.y + r.h + xf.f)));
+            auto col = style.fill.solid;
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x)
+                    put(x, y, col);
+            return;
+        }
+        Backend::draw_rect(r, style, xf); // falls back to path
+    }
+
+    void draw_circle(geom::Point center, double radius,
+                     const PathStyle& style,
+                     const geom::Matrix& xf) override {
+        if (style.fill.kind == Paint::Kind::None || radius <= 0) return;
+        auto c = xf.map(center);
+        // approximate scale from matrix
+        double sx = std::sqrt(xf.a * xf.a + xf.b * xf.b);
+        double r = radius * sx;
+        int x0 = clamp_i(static_cast<int>(std::floor(c.x - r)));
+        int y0 = clamp_i_y(static_cast<int>(std::floor(c.y - r)));
+        int x1 = clamp_i(static_cast<int>(std::ceil(c.x + r)));
+        int y1 = clamp_i_y(static_cast<int>(std::ceil(c.y + r)));
+        double r2 = r * r;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                double dx = x + 0.5 - c.x, dy = y + 0.5 - c.y;
+                if (dx*dx + dy*dy <= r2)
+                    put(x, y, style.fill.solid);
+            }
+        }
+    }
+
+private:
+    static std::uint8_t to_u8(float v) {
+        v = std::max(0.f, std::min(1.f, v));
+        return static_cast<std::uint8_t>(v * 255.f + 0.5f);
+    }
+    int clamp_i(int x) const { return std::max(0, std::min(width_, x)); }
+    int clamp_i_y(int y) const { return std::max(0, std::min(height_, y)); }
+
+    void put(int x, int y, Color c) {
+        if (x < 0 || y < 0 || x >= width_ || y >= height_) return;
+        std::size_t i = static_cast<std::size_t>((y * width_ + x) * 4);
+        // source-over
+        float sa = c.a;
+        float da = pixels_[i+3] / 255.f;
+        float out_a = sa + da * (1 - sa);
+        if (out_a <= 0) return;
+        auto blend = [&](float s, std::uint8_t d) {
+            return static_cast<std::uint8_t>(((s * sa + (d/255.f) * da * (1-sa)) / out_a) * 255.f + 0.5f);
+        };
+        pixels_[i+0] = blend(c.r, pixels_[i+0]);
+        pixels_[i+1] = blend(c.g, pixels_[i+1]);
+        pixels_[i+2] = blend(c.b, pixels_[i+2]);
+        pixels_[i+3] = to_u8(out_a);
+    }
+
+    // Even-odd style scanline fill
+    void fill_polygon(const std::vector<geom::Point>& poly, Color col) {
+        if (poly.size() < 3) return;
+        double miny = poly[0].y, maxy = poly[0].y;
+        for (auto& p : poly) { miny = std::min(miny, p.y); maxy = std::max(maxy, p.y); }
+        int y0 = clamp_i_y(static_cast<int>(std::floor(miny)));
+        int y1 = clamp_i_y(static_cast<int>(std::ceil(maxy)));
+        for (int y = y0; y < y1; ++y) {
+            double scan = y + 0.5;
+            std::vector<double> xs;
+            for (std::size_t i = 0, n = poly.size(); i < n; ++i) {
+                auto a = poly[i], b = poly[(i+1)%n];
+                if ((a.y <= scan && b.y > scan) || (b.y <= scan && a.y > scan)) {
+                    double t = (scan - a.y) / (b.y - a.y);
+                    xs.push_back(a.x + t * (b.x - a.x));
+                }
+            }
+            std::sort(xs.begin(), xs.end());
+            for (std::size_t i = 0; i + 1 < xs.size(); i += 2) {
+                int x0 = clamp_i(static_cast<int>(std::floor(xs[i])));
+                int x1 = clamp_i(static_cast<int>(std::ceil(xs[i+1])));
+                for (int x = x0; x < x1; ++x) put(x, y, col);
+            }
+        }
+    }
+
+    int width_ = 0, height_ = 0;
+    std::vector<std::uint8_t> pixels_;
+};
+
+} // namespace svgpp2::render

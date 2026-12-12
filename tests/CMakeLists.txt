@@ -13,3 +13,7 @@ add_test(NAME geom COMMAND geom_test)
 add_executable(animate_test animate_test.cpp)
 target_link_libraries(animate_test PRIVATE svgpp2::svgpp2)
 add_test(NAME animate COMMAND animate_test)
+
+add_executable(png_test png_test.cpp)
+target_link_libraries(png_test PRIVATE svgpp2::svgpp2)
+add_test(NAME png COMMAND png_test)

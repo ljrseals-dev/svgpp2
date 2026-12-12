@@ -1,32 +1,22 @@
 # svgpp2 — Modern C++ SVG Framework
 
-**v1.1** — header-only · zero external dependencies · C++17
+**v1.2** — header-only · zero external dependencies · C++17 · BSL-1.0
 
-Editable SVG document model with CSS queries, hit-testing, dirty rects, abstract rendering, and sprite-style animation.
+Editable SVG DOM with CSS queries, hit-testing, dirty rects, sprite animation, software rasterizer, and pure-C++ PNG output.
 
 ```cpp
 #include <svgpp2/svgpp2.hpp>
 
 auto doc = svgpp2::dom::Document::load(svg_text);
 
-// CSS query
-for (auto& el : doc.query_selector_all(".sprite"))
-    el->set("opacity", "1");
+// Query + mutate
+for (auto& el : doc.query_selector_all("rect.shape"))
+    el->set("fill", "red");
 
-// Hit-test
-if (auto hit = svgpp2::geom::hit_test(doc, {42, 17}))
-    hit->set("stroke", "orange");
-
-// Sprite animation
-svgpp2::animate::Timeline tl;
-tl.animate(hit, "x", 0, 200, 0, 1.5, /*repeat*/3);
-tl.tick(t);   // call once per frame
-
-// Dirty + render
-svgpp2::geom::DirtyTracker dirty;
-dirty.mark_dirty(*hit);
-svgpp2::render::NullBackend backend;
-svgpp2::render::render_document(doc, backend, 800, 600);
+// Rasterize to PNG (no libpng required)
+svgpp2::render::SoftwareBackend sw;
+svgpp2::render::render_document(doc, sw, 400, 300);
+svgpp2::render::write_png_file("out.png", sw.pixels().data(), sw.width(), sw.height());
 ```
 
 ---
@@ -39,30 +29,28 @@ svgpp2::render::render_document(doc, backend, 800, 600);
 | Path `d` parser | ✅ |
 | CSS selectors + query API | ✅ |
 | Hit-testing + dirty rects | ✅ |
-| Abstract render backend | ✅ |
-| **Sprite / SMIL-lite animation** | ✅ v1.1 |
-| Single-header (`dist/svgpp2.h`) | ✅ |
-| Zero external deps | ✅ |
+| Sprite / SMIL-lite animation | ✅ |
+| Software rasterizer (rect/circle/path) | ✅ v1.2 |
+| Pure-C++ PNG encoder (no libpng) | ✅ v1.2 |
+| Abstract `render::Backend` | ✅ |
+| Single-header amalgamation | ✅ |
+| Zero external dependencies | ✅ |
 
 ---
 
-## Animation (sprite-friendly)
+## PNG & licensing
 
-```cpp
-using namespace svgpp2::animate;
+PNG output is implemented **without libpng** — a minimal pure-C++ encoder using uncompressed deflate stored blocks. Fully compatible with the project’s **BSL-1.0** license.
 
-Timeline tl;
-tl.animate(el, "x", 0, 100, /*begin*/0, /*dur*/1.0, /*repeat*/2);
-tl.animate_values(el, "opacity", {1, 0.2, 1}, 0, 0.5, 4);
+Optional production paths (all license-compatible with BSL-1.0):
 
-// Or load <animate> elements already in the DOM:
-Timeline smil = load_smil(doc.root());
+| Library | License | Role |
+|---------|---------|------|
+| Boost.GIL + libpng | BSL-1.0 / zlib-style | High-quality PNG I/O |
+| plutosvg | MIT | Compact rasterizer backend |
+| nanosvg | zlib | Lightweight path → bezier rasterizer |
 
-// Per-frame:
-tl.tick(now_seconds);
-```
-
-Supported SMIL subset on `<animate>`: `attributeName`, `from`/`to`, `values` (`;`-separated), `begin`, `dur` (`1s`/`500ms`), `repeatCount` (number or `indefinite`).
+Wire any of them through `render::Backend` without touching the core.
 
 ---
 
@@ -72,7 +60,7 @@ Supported SMIL subset on `<animate>`: `attributeName`, `from`/`to`, `values` (`;
 cmake -B build -DCMAKE_CXX_STANDARD=17
 cmake --build build
 ctest --test-dir build
-./build/examples/sprite_anim
+./build/examples/svg_to_png demo.png
 ```
 
 ---
