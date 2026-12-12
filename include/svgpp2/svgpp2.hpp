@@ -11,6 +11,7 @@
 #include "svgpp2/geom/hit_test.hpp"
 #include "svgpp2/geom/dirty.hpp"
 #include "svgpp2/render/backend.hpp"
+#include "svgpp2/animate/timeline.hpp"
 
 namespace svgpp2::dom {
 
