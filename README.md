@@ -1,87 +1,103 @@
-# svgpp2 — Modern C++ SVG Framework (Master PR Blueprint)
+# svgpp2 — Modern C++ SVG Framework
 
-**Status:** Working v0.1 skeleton — header-only, zero external dependencies, C++17.
+**v1.0** — header-only · zero external dependencies · C++17
 
-This repository implements the strategic vision of **feat: svgpp 2.0 – modernize, integrate, innovate**:
-
-- Drop heavy Boost.Spirit dependency
-- Target C++17
-- Introduce a first-class in-memory **DOM** for programmatic editing & serialization
-- Draw inspiration from lightweight peers (nanosvg single-header ethos, plutosvg memory focus)
-- Provide a clean, ergonomic modern C++ API
-
-> Original [svgpp](https://github.com/svgpp/svgpp) last major activity ~2024 (v1.3.x). This is a forward-looking redesign, not a drop-in fork.
-
----
-
-## Quick start
-
-```bash
-cmake -B build -DCMAKE_CXX_STANDARD=17
-cmake --build build
-./build/examples/edit_roundtrip
-ctest --test-dir build
-```
-
-Or just include the aggregate header:
+A complete, editable SVG document model with CSS queries, hit-testing, dirty-rectangle tracking, and an abstract rendering backend. Designed as the concrete foundation for modernizing the original [svgpp](https://github.com/svgpp/svgpp) library.
 
 ```cpp
-#include <svgpp2/svgpp2.hpp>
+#include <svgpp2/svgpp2.hpp>   // modular
+// #include "svgpp2.h"         // or single-header from dist/
 
 auto doc = svgpp2::dom::Document::load(svg_text);
-if (auto rect = doc.root()->find_first("rect"))
-    rect->set("fill", "#00f");
+
+// CSS query
+for (auto& el : doc.query_selector_all("rect.shape, #logo"))
+    el->set("fill", "#00f");
+
+// Hit-test
+if (auto hit = svgpp2::geom::hit_test(doc, {42, 17}))
+    hit->set("stroke", "orange");
+
+// Dirty tracking
+svgpp2::geom::DirtyTracker dirty;
+dirty.mark_dirty(*hit);
+auto region = dirty.take_dirty();
+
+// Render via any backend
+svgpp2::render::NullBackend backend;
+svgpp2::render::render_document(doc, backend, 800, 600);
+
 std::string out = doc.to_string(/*pretty=*/true);
 ```
 
 ---
 
-## What works today
+## Feature matrix
 
-| Claim from the blueprint | Backed by |
+| Capability | Status |
 |---|---|
-| Drop Boost.Spirit | `parser/xml.hpp` — hand-written, zero deps |
-| C++17 baseline | `target_compile_features(... cxx_std_17)` |
-| `dom::Document` / `dom::Element` | `dom/element.hpp`, `dom/document.hpp` |
-| `load / modify / save` round-trip | `tests/roundtrip_test.cpp` cases 2–3 |
-| Editable path command lists | `parser/path.hpp` + `PathCommand` |
-| Header-only core | All implementation is `inline` in headers |
-| nanosvg/plutosvg ethos | small (~1k LOC total), zero external deps |
+| Mutable DOM (`Document` / `Element` / `Attribute`) | ✅ |
+| XML load + pretty/compact serialize | ✅ |
+| Path `d` parser (rel/abs, implicit L after M) | ✅ |
+| CSS selectors (`#id` `.class` `tag` `[attr]` descendant/child) | ✅ |
+| `querySelector` / `querySelectorAll` / `matches` | ✅ |
+| Bounding boxes (rect, circle, ellipse, line, path) | ✅ |
+| Hit-testing (paint-order, pointer-events:none) | ✅ |
+| Dirty-rectangle accumulation | ✅ |
+| Abstract `render::Backend` + NullBackend + DOM walker | ✅ |
+| Single-header amalgamation (`dist/svgpp2.h`) | ✅ |
+| Zero Boost / zero external libraries | ✅ |
 
 ---
 
-## Repository layout
+## Build
 
+```bash
+cmake -B build -DCMAKE_CXX_STANDARD=17
+cmake --build build
+ctest --test-dir build
 ```
-svgpp2/
-├── include/svgpp2/
-│   ├── svgpp2.hpp          ← one-include aggregate
-│   ├── dom/                ← Document, Element, Attribute, PathCommand
-│   └── parser/             ← XML + path d parsers
-├── examples/edit_roundtrip.cpp
-├── tests/roundtrip_test.cpp
-├── docs/
-│   ├── design.md
-│   ├── migration.md
-│   └── master-pr-strategy.md
-├── CMakeLists.txt
-└── LICENSE                 (Boost Software License 1.0)
+
+Single-header:
+
+```bash
+python3 -c "exec(open('tools/amalgamate.py').read())"   # or bash tools/amalgamate.sh
+# then #include "svgpp2.h"
 ```
 
 ---
 
-## Suggested next PR slices
+## Layout
 
-1. `feat(dom): add Element::replace(child, new_child)` + test
-2. `feat(path): add path_to_string(commands)` (inverse of `parse_path`)
-3. `feat(dom): basic CSS class/id selector matcher` for `find_all`
-4. `feat(render): abstract render::Backend interface` (do not bundle nanosvg/plutosvg)
-5. `docs(migration): side-by-side 1.x vs 2.x snippets`
+```
+include/svgpp2/
+  svgpp2.hpp              aggregate header
+  dom/                    Document, Element, Attribute, PathCommand
+  parser/                 XML + path d
+  css/selector.hpp        CSS selector engine
+  geom/                   Point, Rect, Matrix, bbox, hit-test, dirty
+  render/backend.hpp      Backend interface + NullBackend + walker
+examples/edit_roundtrip.cpp
+tests/                    roundtrip, selector, geom
+tools/amalgamate.sh
+dist/svgpp2.h
+docs/
+```
 
-Each slice is independently mergeable and keeps the “no heavy deps” promise intact.
+---
+
+## Design principles
+
+- **Header-only core** – drop in and compile
+- **Zero dependencies** – no Boost, no XML libs, no renderers bundled
+- **Editable first** – the gap nanosvg / plutosvg leave open
+- **Pluggable rendering** – backends live outside; interface stays thin
+- **Incremental** – dirty rects for UI-friendly updates
+
+See `docs/` for migration notes from svgpp 1.x and the original master-PR strategy.
 
 ---
 
 ## License
 
-Boost Software License 1.0 (compatible with original svgpp).
+Boost Software License 1.0
